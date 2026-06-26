@@ -84,7 +84,7 @@ a verdict and the parked record after:
 
 ### PR consent-gate (a thin wrapper over `ondemand`)
 
-`.github/workflows/judge-pr.yml` runs the judge on a PR and gates the merge: `accept` → a passing
+`examples/workflows/judge-pr.yml` runs the judge on a PR and gates the merge: `accept` → a passing
 check, `reject` → a failing check, `needs-judgment` → a `judge:needs-human` label that holds the
 merge until a human resolves it. This is the *judge-when-it-can / human-when-it-can't* junction from
 atlas #5 / tell #8, expressed as a PR hook that can stop async awaiting a human.

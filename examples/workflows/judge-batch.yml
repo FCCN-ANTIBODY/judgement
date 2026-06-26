@@ -1,0 +1,41 @@
+# Template: drain the standing judgement backlog (board mode).
+#
+# Drop this into a USING repo's .github/workflows/ to have the judge work through its open
+# `judge:pending` issues a fixed bucket at a time, crystallizing each verdict back onto the
+# issue. Triggers are yours: this defaults to manual dispatch; the cron is a commented
+# suggestion (cron is a knob, not a default — mirror the constellation's thin-workflow idiom).
+name: judge — batch standing items
+on:
+  workflow_dispatch:
+    inputs:
+      max-batch:
+        description: "Max issues to judge this run (fixed bucket)."
+        required: false
+        default: "20"
+  # schedule:
+  #   - cron: "17 * * * *"   # hourly; edit to your jurisdiction's cadence
+
+permissions:
+  contents: write        # commit the published transparency report
+  issues: write          # comment / label / close the ledger issues
+
+jobs:
+  judge:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4   # so the bundled bin/ and reports/ are present
+      - uses: FCCN-ANTIBODY/judgement@main
+        with:
+          mode: board
+          github-token: ${{ github.token }}
+          agent-key: ${{ secrets.ANTHROPIC_API_KEY }}   # blank => everything parks for a human
+          max-batch: ${{ github.event.inputs.max-batch || '20' }}
+
+      - name: Publish the transparency report
+        run: |
+          set -euo pipefail
+          [ -n "$(git status --porcelain reports/ 2>/dev/null)" ] || { echo "no new report"; exit 0; }
+          git config user.name  "judge"
+          git config user.email "judge@users.noreply.github.com"
+          git add reports/
+          git commit -m "judge: transparency report" && git push || echo "nothing to publish"

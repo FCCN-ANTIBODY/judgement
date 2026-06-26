@@ -39,8 +39,9 @@ Open an issue labelled `judge:pending` whose body carries the request as a fence
 (`constitution_a`, `constitution_b`, `subject`, `guidance`), then run the batch workflow. The judge
 takes a fixed bucket per run, crystallizes each verdict back onto its issue (accept/reject → comment
 + label + close; needs-judgment → `judge:needs-human` + left open), and publishes a
-`reports/judge-*.json`. See [`.github/workflows/judge-batch.yml`](.github/workflows/judge-batch.yml)
-and [`.github/workflows/judge-pr.yml`](.github/workflows/judge-pr.yml) for editable templates.
+`reports/judge-*.json`. Copy [`examples/workflows/judge-batch.yml`](examples/workflows/judge-batch.yml)
+and [`examples/workflows/judge-pr.yml`](examples/workflows/judge-pr.yml) into your own repo's
+`.github/workflows/` — they are editable templates (the PR consent-gate and the batch drainer).
 
 ## Run the core directly
 
