@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+# The summonable constitutional judge — one seam, isolated, with an HONEST default.
+#
+# This is the consolidation of an idiom that already lives in three ejected seams across the
+# constellation, all sharing one contract (read JSON on stdin, print {verdict, reason}):
+#   - ATLAS_MATCH_CMD   (atlas.anecdote.channel/bin/match)  — fit in the matchmaker
+#   - TELL_JUDGE_CMD    (tell.anecdote.channel/bin/judge)   — delegated acceptance, via bin/govern
+#   - the contemplated registration gate (atlas OPEN-QUESTIONS #5 / tell #8) — not yet built
+# Those seams can later delegate HERE unchanged; this contract is a strict superset of theirs.
+#
+# What a judgement compares: two CONSTITUTIONS (the asking side A, the board being asked on B),
+# a SUBJECT (the question/request to post on B's board), and a GUIDANCE — a mini-constitution,
+# a parenthetical that substantially modifies the subject's literal reading ("a goofy question,
+# but joke answers only"). The verdict says whether the subject, as clarified by the guidance,
+# is allowed by BOTH constitutions.
+#
+# Contract: read ONE JSON object on stdin:
+#   { "constitution_a": {"url": "...", "text": "..."},
+#     "constitution_b": {"url": "...", "text": "..."},
+#     "subject": "...", "guidance": "...",
+#     "context": { "caller": "owner/repo", "item_id": "...", "intake": "ondemand|pr|batch" } }
+#   exit 0 always; print a verdict JSON: { "verdict": "...", "reason": "...", "confidence": 0.0 }
+#   verdict in: accept | reject | needs-judgment
+#
+# The junction (atlas OPEN-QUESTIONS #5): the judge has an AVAILABLE and a NOT-AVAILABLE state.
+# `needs-judgment` IS the not-available state — uncertain, rate-limited, out of budget, switched
+# off, or no agent credentials. It routes to a human (always technically possible); it NEVER
+# auto-passes. The default policy below is deliberately honest: with no real agent wired in, it
+# returns `needs-judgment` for anything substantive, exactly as bin/match and bin/judge do today.
+#
+# The agent is the PLUGGABLE half, isolated to one variable:
+#   JUDGE_AGENT_CMD   a command reading the same stdin JSON -> {verdict, reason, confidence}.
+#                     When unset, the bundled adapter (bin/judge-agent) is tried IFF agent
+#                     credentials are present; otherwise we degrade to needs-judgment.
+#   JUDGE_MIN_CONFIDENCE   below this, an `accept`/`reject` is downgraded to needs-judgment
+#                          (the judge's own uncertainty is a not-available state). Default 0.5.
+#
+# Live text is binding (every CONSTITUTION in the constellation says so): when a constitution is
+# given by `url` and its `text` is empty, we fetch the live url and judge against THAT, never a
+# remembered copy.
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+
+in="$(cat)"
+# Validate the envelope up front; a malformed request is itself a not-available state, not a pass.
+if ! printf '%s' "$in" | jq -e . >/dev/null 2>&1; then
+  jq -n '{verdict:"needs-judgment", reason:"malformed request (not valid JSON)", confidence:0}'
+  exit 0
+fi
+
+subject="$(printf '%s' "$in" | jq -r '.subject // ""')"
+agent_cmd="${JUDGE_AGENT_CMD:-}"
+min_conf="${JUDGE_MIN_CONFIDENCE:-0.5}"
+
+verdict() { jq -n --arg v "$1" --arg r "$2" --argjson c "${3:-0}" '{verdict:$v, reason:$r, confidence:$c}'; }
+
+# An empty subject decides nothing and is never an accept.
+if [ -z "${subject//[[:space:]]/}" ]; then
+  verdict reject "empty subject — nothing to judge" 1
+  exit 0
+fi
+
+# Resolve each constitution's live text when only a url was given (live text is binding).
+resolve_text() {
+  local side="$1" url text
+  url="$(printf '%s' "$in" | jq -r ".${side}.url // \"\"")"
+  text="$(printf '%s' "$in" | jq -r ".${side}.text // \"\"")"
+  if [ -z "${text//[[:space:]]/}" ] && [ -n "${url//[[:space:]]/}" ]; then
+    text="$(curl -fsSL --max-time 20 "$url" 2>/dev/null || true)"
+  fi
+  printf '%s' "$text"
+}
+text_a="$(resolve_text constitution_a)"
+text_b="$(resolve_text constitution_b)"
+
+# Both constitutions must be readable to render a real verdict; a missing one is not-available.
+if [ -z "${text_a//[[:space:]]/}" ] || [ -z "${text_b//[[:space:]]/}" ]; then
+  verdict needs-judgment "a constitution is missing or unreadable (text empty and url unfetchable)" 0
+  exit 0
+fi
+
+# Hand the agent a request enriched with the resolved live texts, on stdin, same shape out.
+agent_in="$(printf '%s' "$in" | jq \
+  --arg a "$text_a" --arg b "$text_b" \
+  '.constitution_a.text=$a | .constitution_b.text=$b')"
+
+# Choose the judge: an explicit override, else the bundled adapter IFF it can run (has creds).
+if [ -z "$agent_cmd" ] && [ -x "$here/judge-agent" ] && "$here/judge-agent" --available >/dev/null 2>&1; then
+  agent_cmd="$here/judge-agent"
+fi
+
+if [ -z "$agent_cmd" ]; then
+  # NOT AVAILABLE: no agent and no credentials. Honest default — route to a human.
+  verdict needs-judgment "no judge agent available (set JUDGE_AGENT_CMD or provide agent credentials); a human decides" 0
+  exit 0
+fi
+
+# AVAILABLE: summon the agent. Any failure (rate-limit, quota, crash) is a not-available state.
+raw="$(printf '%s' "$agent_in" | "$agent_cmd" 2>/dev/null || true)"
+if [ -z "${raw//[[:space:]]/}" ] || ! printf '%s' "$raw" | jq -e . >/dev/null 2>&1; then
+  verdict needs-judgment "judge agent unavailable or returned no parseable verdict (rate limit / quota / error); a human decides" 0
+  exit 0
+fi
+
+v="$(printf '%s' "$raw" | jq -r '.verdict // "needs-judgment"')"
+r="$(printf '%s' "$raw" | jq -r '.reason // ""')"
+c="$(printf '%s' "$raw" | jq -r '.confidence // 0')"
+
+# Unknown verdict label => not-available, not a guess.
+case "$v" in
+  accept|reject|needs-judgment) : ;;
+  *) verdict needs-judgment "judge agent returned an unrecognized verdict '$v'; a human decides" 0; exit 0 ;;
+esac
+
+# The judge's OWN uncertainty is a not-available state: a low-confidence accept/reject is a human call.
+if [ "$v" != "needs-judgment" ]; then
+  below="$(jq -n --argjson c "$c" --argjson m "$min_conf" '$c < $m')"
+  if [ "$below" = "true" ]; then
+    verdict needs-judgment "judge confidence ${c} below threshold ${min_conf} (was: ${v}); a human decides" "$c"
+    exit 0
+  fi
+fi
+
+verdict "$v" "$r" "$c"

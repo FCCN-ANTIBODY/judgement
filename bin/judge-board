@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# The Issues-as-ledger intake. Issues on the USING repo are where the slush lives before and
+# after a judgement — the durable state a stateless action needs:
+#
+#   - WORKLIST IN  : open issues labelled `judge:pending` are the standing items to judge.
+#   - THE BLOCK    : an issue NOT labelled `judge:pending` is invisible to the worklist query,
+#                    so the judge never re-handles "what is already there" — exactly the state
+#                    block the design wants. A `judge:needs-human` issue stays OPEN as the
+#                    awaiting-a-human record; the judge skips it until a human relabels it.
+#   - VERDICT OUT  : accept/reject → comment the reason, label, and CLOSE. needs-judgment →
+#                    label `judge:needs-human`, drop `judge:pending`, and LEAVE OPEN — the
+#                    crystallized nondeterministic item, parked for human intervention.
+#   - FIXED BUCKET : at most JUDGE_MAX_BATCH items per run (atlas OPEN-QUESTIONS #5'
+#                    load-bearing constraint), and the deferred remainder is LOGGED, never
+#                    silently dropped — a judgement backlog must not masquerade as an outage.
+#   - REPORT       : a publishable reports/judge-<stamp>.json mirroring tell's bin/govern, so
+#                    the verdicts are auditable; the issue labels are its matching ledger.
+#
+# Each `judge:pending` issue carries its judgement request as a fenced ```json block in its body:
+#   { "constitution_a": {"url"|"text"}, "constitution_b": {"url"|"text"},
+#     "subject": "...", "guidance": "..." }
+#
+# Needs `gh` authenticated for the using repo (the built-in GITHUB_TOKEN is enough: issues:write).
+#
+#   bin/judge-board
+# Env: JUDGE_MAX_BATCH (default 20), GH_REPO (owner/name; gh infers it in a checkout),
+#      JUDGE_CMD (override the judge; default this action's bin/judge), JUDGE_REPORTS_DIR.
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+judge="${JUDGE_CMD:-$here/judge}"
+max="${JUDGE_MAX_BATCH:-20}"
+repo_args=(); [ -n "${GH_REPO:-}" ] && repo_args=(--repo "$GH_REPO")
+pending_label="judge:pending"
+
+command -v gh >/dev/null 2>&1 || { echo "::error::gh not found"; exit 1; }
+
+# Pull a fixed bucket of standing items, oldest first; log what we defer past the cap.
+all="$(gh issue list "${repo_args[@]}" --state open --label "$pending_label" \
+        --json number,title,body --limit 200 2>/dev/null || echo '[]')"
+total="$(printf '%s' "$all" | jq 'length')"
+batch="$(printf '%s' "$all" | jq -c --argjson n "$max" '.[0:$n]')"
+n="$(printf '%s' "$batch" | jq 'length')"
+if [ "$total" -gt "$max" ]; then
+  echo "judge-board: $total pending, judging $max this run; $((total - max)) deferred to the next run (fixed bucket)" >&2
+fi
+[ "$n" -gt 0 ] || { echo "judge-board: nothing pending" >&2; exit 0; }
+
+stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+reports_dir="${JUDGE_REPORTS_DIR:-$here/../reports}"
+mkdir -p "$reports_dir"
+entries="[]"
+
+extract_request() {
+  # First fenced ```json block in the issue body; tolerate a leading "json" language tag.
+  printf '%s' "$1" | awk '
+    /^[[:space:]]*```/ { if (inb) { exit } else { inb=1; next } }
+    inb { print }
+  ' | { body="$(cat)"; printf '%s' "${body#json}"; }
+}
+
+i=0
+while [ "$i" -lt "$n" ]; do
+  item="$(printf '%s' "$batch" | jq -c ".[$i]")"; i=$((i+1))
+  num="$(printf '%s' "$item" | jq -r '.number')"
+  body="$(printf '%s' "$item" | jq -r '.body // ""')"
+  req="$(extract_request "$body")"
+
+  if [ -z "${req//[[:space:]]/}" ] || ! printf '%s' "$req" | jq -e . >/dev/null 2>&1; then
+    verdict="needs-judgment"; reason="no parseable judgement request (expected a fenced json block)"; conf=0
+  else
+    # Stamp provenance into context so the verdict/report can be traced to the issue.
+    req="$(printf '%s' "$req" | jq -c --arg n "$num" '.context = ((.context // {}) + {item_id:$n, intake:"issue"})')"
+    v="$(printf '%s' "$req" | "$judge")"
+    verdict="$(printf '%s' "$v" | jq -r '.verdict // "needs-judgment"')"
+    reason="$(printf '%s' "$v" | jq -r '.reason // ""')"
+    conf="$(printf '%s' "$v" | jq -r '.confidence // 0')"
+  fi
+
+  case "$verdict" in
+    accept|reject)
+      gh issue comment "$num" "${repo_args[@]}" --body "judgement: **$verdict** — $reason (confidence $conf)" >/dev/null 2>&1 || true
+      gh issue edit "$num" "${repo_args[@]}" --add-label "judge:$verdict" --remove-label "$pending_label" >/dev/null 2>&1 || true
+      gh issue close "$num" "${repo_args[@]}" --reason completed >/dev/null 2>&1 || true
+      ;;
+    *)
+      verdict="needs-judgment"
+      gh issue comment "$num" "${repo_args[@]}" --body "judgement: **needs-judgment** — $reason. Parked for human intervention; relabel \`$pending_label\` to re-submit." >/dev/null 2>&1 || true
+      gh issue edit "$num" "${repo_args[@]}" --add-label "judge:needs-human" --remove-label "$pending_label" >/dev/null 2>&1 || true
+      ;;
+  esac
+
+  entries="$(printf '%s' "$entries" | jq -c --arg num "$num" --arg v "$verdict" --arg r "$reason" --arg c "$conf" \
+    '. + [{ issue: ($num|tonumber), verdict: $v, reason: $r, confidence: ($c|tonumber) }]')"
+  echo "judge-board: #$num → $verdict" >&2
+done
+
+report="$reports_dir/judge-$stamp.json"
+jq -n --arg at "$stamp" --argjson entries "$entries" '
+  { generated_at: $at,
+    counts: ( $entries | group_by(.verdict) | map({(.[0].verdict): length}) | add // {} ),
+    records: $entries }' > "$report"
+echo "$report"

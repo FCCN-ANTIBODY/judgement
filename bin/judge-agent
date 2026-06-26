@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# The bundled reference agent adapter for bin/judge. Summons an intelligent judgement step
+# over the Anthropic Messages API, given agent credentials. This is the "if you have agent
+# credentials for it to spawn in and make that judgment" path — and it is ONE adapter behind
+# the JUDGE_AGENT_CMD seam, not the only one: any command honoring the same stdin/stdout
+# contract can replace it (a different provider, a local model, a human's resolved verdicts).
+#
+# Availability probe:
+#   bin/judge-agent --available   -> exit 0 iff it can run (has credentials), else exit 1.
+# bin/judge calls this first so the junction can degrade to a human when no agent is summonable.
+#
+# Verdict mode (no --available): read the SAME stdin JSON bin/judge passes
+#   { constitution_a:{text}, constitution_b:{text}, subject, guidance, context } and print
+#   { "verdict": "...", "reason": "...", "confidence": 0.0 } on stdout. The compare MECHANICS
+#   are not the point here (they are a prompt, easily swapped); the contract and failover are.
+#
+# Credentials + model (override to taste):
+#   ANTHROPIC_API_KEY   required to run; absent => --available fails => bin/judge → human.
+#   JUDGE_MODEL         default claude-opus-4-8.
+#   JUDGE_API_URL       default https://api.anthropic.com/v1/messages.
+set -euo pipefail
+
+api_key="${ANTHROPIC_API_KEY:-}"
+model="${JUDGE_MODEL:-claude-opus-4-8}"
+url="${JUDGE_API_URL:-https://api.anthropic.com/v1/messages}"
+
+# Availability = do we hold agent credentials? (The other not-available states — rate limit,
+# quota, low confidence — surface at call time and bin/judge maps them to needs-judgment.)
+if [ "${1:-}" = "--available" ]; then
+  [ -n "$api_key" ] && exit 0 || exit 1
+fi
+[ -n "$api_key" ] || { echo '{"verdict":"needs-judgment","reason":"no agent credentials","confidence":0}'; exit 0; }
+
+in="$(cat)"
+a="$(printf '%s' "$in" | jq -r '.constitution_a.text // ""')"
+b="$(printf '%s' "$in" | jq -r '.constitution_b.text // ""')"
+subject="$(printf '%s' "$in" | jq -r '.subject // ""')"
+guidance="$(printf '%s' "$in" | jq -r '.guidance // ""')"
+
+system='You are a constitutional judge in the anecdote.channel constellation. Two parties each bind themselves in the open with a CONSTITUTION. One party (A) wants to post a SUBJECT — a question or request — on the other party (B)'"'"'s message board. A GUIDANCE accompanies the subject: a mini-constitution, a parenthetical that clarifies or substantially narrows what the subject literally says (for example a goofy question carrying the guidance "joke answers only"). Judge the subject AS CLARIFIED BY THE GUIDANCE against BOTH constitutions. Return accept only if it is permitted by both; reject if it is disallowed by either; needs-judgment if you are genuinely unsure, the constitutions are silent on the matter, or the request is ambiguous enough that a human should decide. Set confidence in [0,1] to your certainty in the verdict; when in doubt, prefer a low confidence and needs-judgment over a confident guess. Be brief and concrete in reason.'
+
+# Force a schema-valid verdict object; adaptive thinking improves the judgement.
+body="$(jq -n \
+  --arg model "$model" --arg system "$system" \
+  --arg a "$a" --arg b "$b" --arg subject "$subject" --arg guidance "$guidance" '
+  {
+    model: $model,
+    max_tokens: 1024,
+    thinking: { type: "adaptive" },
+    system: $system,
+    output_config: { format: { type: "json_schema", schema: {
+      type: "object",
+      properties: {
+        verdict: { type: "string", enum: ["accept","reject","needs-judgment"] },
+        reason:  { type: "string" },
+        confidence: { type: "number" }
+      },
+      required: ["verdict","reason","confidence"],
+      additionalProperties: false
+    } } },
+    messages: [ { role: "user", content: (
+      "CONSTITUTION A (the asking side):\n" + $a +
+      "\n\n---\n\nCONSTITUTION B (the board being asked on):\n" + $b +
+      "\n\n---\n\nSUBJECT (to post on B'"'"'s board):\n" + $subject +
+      "\n\nGUIDANCE (clarifies/narrows the subject):\n" + $guidance +
+      "\n\nIs the subject, as clarified by the guidance, allowed by BOTH constitutions?"
+    ) } ]
+  }')"
+
+resp="$(curl -sS --max-time 120 "$url" \
+  -H "content-type: application/json" \
+  -H "x-api-key: $api_key" \
+  -H "anthropic-version: 2023-06-01" \
+  -d "$body" 2>/dev/null || true)"
+
+# Any failure (rate limit, quota, network, refusal) → needs-judgment; bin/judge routes to a human.
+if [ -z "${resp//[[:space:]]/}" ] || ! printf '%s' "$resp" | jq -e . >/dev/null 2>&1; then
+  echo '{"verdict":"needs-judgment","reason":"agent request failed (network/timeout)","confidence":0}'; exit 0
+fi
+if [ "$(printf '%s' "$resp" | jq -r '.type // ""')" = "error" ]; then
+  err="$(printf '%s' "$resp" | jq -r '.error.type // "api_error"')"
+  jq -n --arg e "$err" '{verdict:"needs-judgment", reason:("agent unavailable: "+$e), confidence:0}'; exit 0
+fi
+if [ "$(printf '%s' "$resp" | jq -r '.stop_reason // ""')" = "refusal" ]; then
+  echo '{"verdict":"needs-judgment","reason":"agent declined to judge (refusal)","confidence":0}'; exit 0
+fi
+
+# Pull the schema-constrained JSON out of the first text block.
+text="$(printf '%s' "$resp" | jq -r '[.content[]? | select(.type=="text") | .text] | first // ""')"
+if [ -z "${text//[[:space:]]/}" ] || ! printf '%s' "$text" | jq -e . >/dev/null 2>&1; then
+  echo '{"verdict":"needs-judgment","reason":"agent returned no parseable verdict","confidence":0}'; exit 0
+fi
+printf '%s' "$text" | jq -c '{verdict, reason, confidence}'
