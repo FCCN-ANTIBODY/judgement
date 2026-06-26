@@ -1,0 +1,109 @@
+name: "judgement"
+description: >
+  A summonable constitutional judge: bring two constitutions together with a subject (a question
+  to post on the other's board) and a guidance (a mini-constitution that clarifies/narrows the
+  subject literally), and render a verdict — accept | reject | needs-judgment. The judge is a
+  JUNCTION, not a hard gate: given agent credentials it spawns in and decides; when it is
+  unavailable (no credentials, rate-limited, out of budget, switched off, or simply unsure) it
+  returns needs-judgment, the safe failover to a human — which is always technically possible.
+
+  The bundled bin/judge is the CODE (the contract + honest default + the agent seam); the DATA —
+  the two constitutions, the subject, the guidance, the credentials — is supplied by the CALLER,
+  never baked in (the code-vs-data split the register/ingress actions already make).
+
+  Two modes. `ondemand`: judge one {A, B, subject, guidance} and emit the verdict as outputs.
+  `board`: drain a fixed bucket of the CALLING repo's open `judge:pending` issues, judging each
+  and crystallizing the verdict back onto the issue (accept/reject → comment + label + close;
+  needs-judgment → label `judge:needs-human` and leave open as the awaiting-a-human record).
+
+inputs:
+  mode:
+    description: "ondemand (judge one request from the inputs below) or board (drain judge:pending issues)."
+    required: false
+    default: "ondemand"
+
+  # --- ondemand inputs ---
+  constitution-a:
+    description: "The asking side's constitution: a URL (https://… — fetched live) or inline text."
+    required: false
+    default: ""
+  constitution-b:
+    description: "The board being asked on: a URL (https://… — fetched live) or inline text."
+    required: false
+    default: ""
+  subject:
+    description: "The question/request to post on B's board."
+    required: false
+    default: ""
+  guidance:
+    description: "Mini-constitution: a parenthetical that clarifies/narrows the subject's literal reading."
+    required: false
+    default: ""
+
+  # --- shared / agent ---
+  agent-key:
+    description: "ANTHROPIC_API_KEY for the bundled judge agent. Pass a secret. Blank => degrade to needs-judgment (human)."
+    required: false
+    default: ""
+  judge-cmd:
+    description: "Override the agent behind the judge (JUDGE_AGENT_CMD). Blank => the bundled credential-gated agent."
+    required: false
+    default: ""
+  min-confidence:
+    description: "Below this confidence an accept/reject is downgraded to needs-judgment (the judge's own uncertainty)."
+    required: false
+    default: "0.5"
+
+  # --- board inputs ---
+  github-token:
+    description: "Token with issues:write on the CALLING repo (the built-in GITHUB_TOKEN). Required for board mode."
+    required: false
+    default: ""
+  max-batch:
+    description: "board mode: max issues judged per run (fixed bucket; the remainder is logged, not dropped)."
+    required: false
+    default: "20"
+
+  install-gh:
+    description: "Apt-install gh on the runner for board mode (set false if already present)."
+    required: false
+    default: "true"
+
+outputs:
+  verdict:
+    description: "ondemand: accept | reject | needs-judgment."
+    value: ${{ steps.judge.outputs.verdict }}
+  reason:
+    description: "ondemand: the judge's stated reason."
+    value: ${{ steps.judge.outputs.reason }}
+  confidence:
+    description: "ondemand: the judge's confidence in [0,1]."
+    value: ${{ steps.judge.outputs.confidence }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install gh
+      if: ${{ inputs.mode == 'board' && inputs.install-gh == 'true' }}
+      shell: bash
+      run: command -v gh >/dev/null 2>&1 || { sudo apt-get update && sudo apt-get install -y gh; }
+
+    - name: Ensure bundled scripts are executable
+      shell: bash
+      run: chmod +x "$GITHUB_ACTION_PATH"/run.sh "$GITHUB_ACTION_PATH"/bin/* 2>/dev/null || true
+
+    - name: Render judgement
+      id: judge
+      shell: bash
+      env:
+        JUDGE_MODE: ${{ inputs.mode }}
+        JUDGE_CONSTITUTION_A: ${{ inputs.constitution-a }}
+        JUDGE_CONSTITUTION_B: ${{ inputs.constitution-b }}
+        JUDGE_SUBJECT: ${{ inputs.subject }}
+        JUDGE_GUIDANCE: ${{ inputs.guidance }}
+        ANTHROPIC_API_KEY: ${{ inputs.agent-key }}
+        JUDGE_AGENT_CMD: ${{ inputs.judge-cmd }}
+        JUDGE_MIN_CONFIDENCE: ${{ inputs.min-confidence }}
+        GH_TOKEN: ${{ inputs.github-token }}
+        JUDGE_MAX_BATCH: ${{ inputs.max-batch }}
+      run: bash "$GITHUB_ACTION_PATH/run.sh"
